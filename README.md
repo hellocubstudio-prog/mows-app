@@ -37,7 +37,7 @@ you then need at least one founder; easiest is to seed, change names/PINs, and d
    (offered after the first sign-in on a phone, or in Settings).
 
 Render's free plan sleeps when idle; scheduled jobs (invoices, daily backup, Monday review) run hourly while awake and
-catch up when it wakes. The `starter` plan in `render.yaml` stays awake.
+catch up when it wakes. `render.yaml` uses the free plan; switch `plan: free` to `plan: starter` to keep it awake.
 
 ## How it works
 

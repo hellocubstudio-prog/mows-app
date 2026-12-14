@@ -2,7 +2,7 @@ services:
   - type: web
     name: cowork-os
     runtime: node
-    plan: starter
+    plan: free
     region: singapore
     buildCommand: npm ci --omit=dev
     startCommand: npm start
