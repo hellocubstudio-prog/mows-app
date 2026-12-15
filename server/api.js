@@ -6,7 +6,7 @@ import { applyRules, todayIST } from '../public/shared/logic.js';
 import {
   db, getRow, listRows, writeRow, nextCounter, getCounter, nowISO, newId, getSettings, setSetting, logActivity, withLock, decode,
 } from './db.js';
-import { requireUser, requireWriter, requireVault, hashPin } from './auth.js';
+import { requireUser, requireWriter, requireVault, hashPin, verifyPin } from './auth.js';
 
 // ---------- core save (used by API, jobs and seed) ----------
 function fyLabel(date) {
@@ -65,6 +65,8 @@ export async function applyOp(op, user, settings) {
   // Optimistic concurrency: an edit must be based on the version currently stored.
   // A device that was offline with an older copy gets a conflict and the newer row back, never an overwrite.
   if (existing && user.id !== 'system' && existing.version !== op.base_version) return { status: 'conflict', row: existing };
+  // An edit to a record that no longer exists (e.g. sample data was cleared) must not bring back a half record.
+  if (!existing && op.op === 'upsert' && op.base_version != null && user.id !== 'system') return { status: 'error', errors: { _: 'This record no longer exists' } };
   const now = nowISO();
   const stamp = async rec => { rec.version = (existing?.version || 0) + 1; rec.seq = await nextCounter('seq'); rec.updated_at = now; rec.updated_by = user.id; };
 
@@ -198,7 +200,7 @@ export function apiRouter({ generateInvoices }) {
       }
       return { seq, changes };
     });
-    res.json({ ...out, full: since === 0, founders: await founders(), settings: publicSettings(await getSettings()), server_time: nowISO(), today: todayIST() });
+    res.json({ ...out, reset: await getCounter('reset'), full: since === 0, founders: await founders(), settings: publicSettings(await getSettings()), server_time: nowISO(), today: todayIST() });
   });
 
   r.post('/mutate', requireWriter, async (req, res) => {
@@ -336,6 +338,42 @@ export function apiRouter({ generateInvoices }) {
     res.setHeader('Content-Type', 'application/gzip');
     res.setHeader('Content-Disposition', `attachment; filename="cowork-os-backup-${String(row.created_at).slice(0, 10)}.json.gz"`);
     res.send(Buffer.from(row.data, 'base64'));
+  });
+
+  // Clear sample data: wipes the business records so the founders can start fresh.
+  // Founder logins, passkeys, preferences, checklists and backups stay. A backup is taken first.
+  const SETUP_ENTITIES = ['plans', 'spaces', 'accounts'];
+  r.post('/admin/clear-data', requireWriter, async (req, res) => {
+    const s = await getSettings();
+    if (!verifyPin(String(req.body?.vault_pin || ''), s.vault_pin_hash)) {
+      await logActivity(req.user.id, 'admin', null, 'denied', `${req.user.name} entered a wrong vault PIN to clear data`);
+      return res.status(401).json({ error: 'Wrong vault PIN' });
+    }
+    const keepSetup = req.body?.keep_setup === true;
+    const out = await withLock(async () => {
+      const backup = await runBackup('before-clear');
+      const cleared = {};
+      for (const e of SYNC_ENTITIES) {
+        if (keepSetup && SETUP_ENTITIES.includes(e)) continue;
+        const n = Number((await db.execute(`SELECT COUNT(*) AS n FROM ${e}`)).rows[0].n);
+        await db.execute(`DELETE FROM ${e}`);
+        if (n) cleared[e] = n;
+      }
+      await db.execute('DELETE FROM documents');
+      await db.execute('DELETE FROM applied_ops');
+      await db.execute('DELETE FROM activity');
+      // Restart numbering (member codes, invoice and receipt numbers) at 0001; keep the sync counter moving forward.
+      await db.execute("DELETE FROM meta WHERE key NOT IN ('seq', 'reset')");
+      await nextCounter('seq');
+      await nextCounter('reset'); // tells every device to re-download everything
+      // Sample company details go too; the founders fill in their own in Settings.
+      for (const [k, v] of Object.entries({ company_name: '', legal_name: '', address: '', gstin: '', phone: '', email: '', upi_id: '', bank_details: '', invoice_prefix: 'INV' })) await setSetting(k, v);
+      if (!keepSetup) await setSetting('floor_names', {});
+      return { backup: backup.id, cleared };
+    });
+    const total = Object.values(out.cleared).reduce((a, b) => a + b, 0);
+    await logActivity(req.user.id, 'admin', null, 'delete', `${req.user.name} cleared the sample data (${total} records${keepSetup ? '; kept plans, spaces and accounts' : ''}). A backup was taken first.`);
+    res.json({ ok: true, ...out });
   });
 
   // Documents vault (second PIN)

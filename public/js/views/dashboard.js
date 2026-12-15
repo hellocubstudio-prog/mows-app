@@ -116,7 +116,7 @@ export default {
     const edit = !!state.edit;
     const visible = list.filter(c => !c.hidden);
     const hidden = list.filter(c => c.hidden);
-    return html`<div class="page-head"><div class="grow sec small">${fdate(d.T)} · ${store.settings.company_name || ''}</div>
+    return html`<div class="page-head"><div class="grow sec small">${fdate(d.T)}${store.settings.company_name ? ` · ${store.settings.company_name}` : ''}</div>
       <button class="btn sm ${edit ? 'primary' : ''}" data-act="edit">${icon(edit ? 'check' : 'edit')} ${edit ? 'Done' : 'Edit layout'}</button></div>
       ${edit ? html`<div class="banner">${icon('drag')}<span class="grow small">Drag cards by the handle, tap the size letter to resize, hide what you don't need. ${device() === 'phone' ? 'Phone' : 'Laptop'} layout is saved separately.</span><button class="btn sm" data-act="reset">Reset</button></div>` : ''}
       <div class="dash ${edit ? 'editing' : ''}">${visible.map(c => html`<section class="card s-${c.size}" data-card="${c.id}">

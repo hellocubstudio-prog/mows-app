@@ -5,6 +5,36 @@ import { registerPasskey, applyTheme } from '../app.js';
 
 const COMPANY = [['company_name', 'Trading name'], ['legal_name', 'Legal name'], ['gstin', 'GSTIN'], ['state', 'State'], ['address', 'Address'], ['phone', 'Phone'], ['email', 'Email'], ['upi_id', 'UPI ID'], ['bank_details', 'Bank details (printed on invoices)'], ['invoice_prefix', 'Invoice prefix'], ['member_prefix', 'Member ID prefix'], ['invoice_due_days', 'Invoice due in (days)']];
 
+function clearDataSheet(ctx) {
+  const n = e => ctx.store.all(e).length;
+  const s = sheet({
+    title: 'Clear sample data',
+    body: html`<div class="stack" style="gap:12px">
+      <div class="small">This permanently removes <b>${n('members')} members, ${n('bookings')} bookings, ${n('leads')} leads, ${n('invoices')} invoices, ${n('transactions')} transactions</b>, tasks, events, meetings, goals, the activity log and the sample company details, on every device.</div>
+      <div class="small muted">Stays: founder logins, PINs, Face ID, checklists and backups. A backup is taken first, so nothing is lost for good.</div>
+      <label class="check"><input type="checkbox" data-keep><span>Keep membership plans, desks & rooms, and bank/cash accounts (${n('plans')} plans · ${n('spaces')} spaces · ${n('accounts')} accounts)</span></label>
+      <div class="field"><label>Vault PIN to confirm</label><input class="input" type="password" inputmode="numeric" maxlength="6" autocomplete="off" data-pin></div>
+      <div class="small danger-text" data-err></div></div>`,
+    footer: html`<button class="btn" data-x>Cancel</button><button class="btn danger" data-ok>${icon('trash')} Clear everything</button>`,
+  });
+  const q = x => s.el.querySelector(x);
+  q('[data-x]').onclick = () => s.close();
+  q('[data-ok]').onclick = async () => {
+    const pin = q('[data-pin]').value;
+    if (!/^\d{6}$/.test(pin)) return (q('[data-err]').textContent = 'Enter the 6-digit vault PIN');
+    if (!ctx.store.online) return (q('[data-err]').textContent = 'You need to be online to do this');
+    q('[data-ok]').disabled = true; q('[data-err]').textContent = '';
+    try {
+      await ctx.store.sync();
+      await api('/api/admin/clear-data', { method: 'POST', body: { vault_pin: pin, keep_setup: q('[data-keep]').checked } });
+      await ctx.store.sync({ full: true });
+      Object.keys(localStorage).filter(k => k === 'cos_read_alerts').forEach(k => localStorage.removeItem(k));
+      s.close(); toast('Sample data cleared — add your company details below');
+      ctx.rerender();
+    } catch (e) { q('[data-ok]').disabled = false; q('[data-err]').textContent = e.message; }
+  };
+}
+
 function pinSheet(title, url) {
   const s = sheet({
     title, body: html`<div class="form-grid"><div class="field full"><label>Current PIN</label><input class="input" type="password" inputmode="numeric" maxlength="6" data-cur></div><div class="field"><label>New 6-digit PIN</label><input class="input" type="password" inputmode="numeric" maxlength="6" data-new></div><div class="field"><label>Repeat new PIN</label><input class="input" type="password" inputmode="numeric" maxlength="6" data-rep></div><div class="full small danger-text" data-err></div></div>`,
@@ -43,6 +73,7 @@ export const settingsView = {
       <div class="card"><h3>${icon('download')} Export</h3><div class="btns"><a class="btn sm" href="/api/export.xlsx">${icon('download')} Everything (Excel)</a></div><div class="field" style="margin-top:12px"><label>One table as CSV</label><div class="row"><select class="input" data-exp>${SYNC_ENTITIES.map(e => html`<option value="${e}">${ENTITIES[e].label}</option>`)}</select><button class="btn" data-act="csv">CSV</button></div></div></div>
       <div class="card"><h3>${icon('history')} Backups</h3><div class="tiny muted" style="margin-bottom:8px">A backup is taken automatically every day; the last 14 are kept.</div><div class="list" data-backups><div class="muted small">Loading…</div></div>${store.canWrite() ? html`<button class="btn sm" style="margin-top:10px" data-act="backup">Back up now</button>` : ''}</div>
       <div class="card"><h3>${icon('lock')} Documents vault</h3><button class="btn sm" data-act="vaultpin">Change vault PIN</button></div>
+      ${store.canWrite() ? html`<div class="card"><h3>${icon('trash')} Start fresh</h3><div class="tiny muted" style="margin-bottom:10px">Remove the sample members, desks, bookings, leads, invoices and money so you can enter your real data. Founder logins, PINs and Face ID stay.</div><button class="btn danger" data-act="cleardata">${icon('trash')} Clear sample data</button></div>` : ''}
     </div></div>`;
   },
   async mount(el) {
@@ -53,6 +84,7 @@ export const settingsView = {
   actions: {
     pin: () => pinSheet('Change your PIN', '/api/auth/pin'),
     vaultpin: () => pinSheet('Change vault PIN', '/api/auth/vault/pin'),
+    cleardata: (_el, ctx) => clearDataSheet(ctx),
     passkey: async (_el, ctx) => { if (await registerPasskey()) { ctx.store.me = await api('/api/auth/me'); ctx.rerender(); } },
     rmkey: async (el, ctx) => { await api(`/api/auth/webauthn/${encodeURIComponent(el.dataset.id)}`, { method: 'DELETE' }); localStorage.removeItem('cos_passkey_' + ctx.store.me.id); ctx.store.me = await api('/api/auth/me'); ctx.rerender(); toast('Removed'); },
     theme: (el, ctx) => { localStorage.setItem('cos_theme', el.dataset.v); applyTheme(el.dataset.v); ctx.rerender(); },

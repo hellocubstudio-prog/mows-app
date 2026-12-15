@@ -40,7 +40,7 @@ class Store extends EventTarget {
     this.data = Object.fromEntries(SYNC_ENTITIES.map(e => [e, new Map()]));
     this.cache = {};
     this.founders = []; this.settings = {}; this.me = null;
-    this.seq = 0; this.outbox = []; this.inflight = false;
+    this.seq = 0; this.reset = null; this.outbox = []; this.inflight = false;
     this.online = navigator.onLine; this.status = 'idle'; this.lastSync = null; this.serverToday = null;
     this.dirty = new Set();
     window.addEventListener('online', () => { this.online = true; this.sync(); this.emit('status'); });
@@ -51,7 +51,7 @@ class Store extends EventTarget {
   // ---------- persistence ----------
   async load() {
     const meta = await kvGet('meta').catch(() => null);
-    if (meta) Object.assign(this, { seq: meta.seq || 0, founders: meta.founders || [], settings: meta.settings || {}, me: meta.me || null, lastSync: meta.lastSync || null });
+    if (meta) Object.assign(this, { seq: meta.seq || 0, reset: meta.reset ?? null, founders: meta.founders || [], settings: meta.settings || {}, me: meta.me || null, lastSync: meta.lastSync || null });
     for (const e of SYNC_ENTITIES) {
       const rows = await kvGet('t:' + e).catch(() => null);
       if (rows) this.data[e] = new Map(rows.map(r => [r.id, r]));
@@ -64,7 +64,7 @@ class Store extends EventTarget {
     this._pt = setTimeout(async () => {
       const dirty = [...this.dirty]; this.dirty.clear();
       for (const e of dirty) await kvSet('t:' + e, [...this.data[e].values()]);
-      await kvSet('meta', { seq: this.seq, founders: this.founders, settings: this.settings, me: this.me, lastSync: this.lastSync });
+      await kvSet('meta', { seq: this.seq, reset: this.reset, founders: this.founders, settings: this.settings, me: this.me, lastSync: this.lastSync });
     }, 250);
   }
   persistOutbox() { return kvSet('outbox', this.outbox); }
@@ -210,6 +210,9 @@ class Store extends EventTarget {
   async pull(full = false) {
     if (!this.online) { this.setStatus('offline'); return; }
     const res = await api(`/api/sync?since=${full ? 0 : this.seq}`);
+    // The data was cleared on the server since this device last synced: re-download everything.
+    if (!res.full && this.reset != null && res.reset !== this.reset) return this.pull(true);
+    this.reset = res.reset;
     const pendingKeys = new Set(this.outbox.map(o => `${o.entity}:${o.id}`));
     if (res.full) {
       for (const e of SYNC_ENTITIES) for (const [id, row] of this.data[e]) if (!pendingKeys.has(`${e}:${id}`) && !(res.changes[e] || []).some(r => r.id === id)) this.dropRow(e, id);
