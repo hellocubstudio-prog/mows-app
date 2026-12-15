@@ -1,9 +1,116 @@
 import { SYNC_ENTITIES, ENTITIES } from '../../shared/schema.js';
 import { html, raw, icon, fdate, fdatetime, toast, sheet, emptyState, promptSheet } from '../ui.js';
 import { api } from '../store.js';
+import { FILES, parseCSV, detectFile, guessMapping, buildImport } from '../zoho.js';
 import { registerPasskey, applyTheme } from '../app.js';
 
 const COMPANY = [['company_name', 'Trading name'], ['legal_name', 'Legal name'], ['gstin', 'GSTIN'], ['state', 'State'], ['address', 'Address'], ['phone', 'Phone'], ['email', 'Email'], ['upi_id', 'UPI ID'], ['bank_details', 'Bank details (printed on invoices)'], ['invoice_prefix', 'Invoice prefix'], ['member_prefix', 'Member ID prefix'], ['invoice_due_days', 'Invoice due in (days)']];
+
+function zohoSheet(ctx) {
+  const { store } = ctx;
+  const files = []; // { name, headers, rows, type, map }
+  let result = null; let busy = false;
+  const plans = store.all('plans').filter(p => !p.deleted);
+  const accounts = store.all('accounts').filter(a => !a.deleted);
+  const s = sheet({
+    title: 'Import from Zoho Books', wide: true,
+    body: html`<div class="stack" style="gap:14px">
+      <div class="small"><b>1. Export from Zoho Books</b> (on a laptop): open each list below, click the <b>⋯</b> menu at the top right → <b>Export</b> → choose <b>CSV</b> → Export. Pick "All" for the date range.
+        <ul class="small" style="margin:6px 0 0 18px;padding:0">${Object.values(FILES).map(f => html`<li><b>${f.zoho}</b></li>`)}</ul>
+        <div class="tiny muted" style="margin-top:6px">Or Settings → Data Backup in Zoho gives all of them in one ZIP; unzip it first. Any file can be left out.</div></div>
+      <div class="field"><label><b>2. Choose the CSV files</b> (you can pick several at once)</label><input class="input" type="file" accept=".csv,text/csv" multiple data-files></div>
+      <div data-filelist></div>
+      <div class="form-grid">
+        <div class="field"><label>Plan for imported members</label><select class="input" data-plan>${plans.map(p => html`<option value="${p.id}">${p.name} · ₹${p.price}/${p.billing_cycle}</option>`)}<option value="">New plan "Imported from Zoho" (₹0 — set prices later)</option></select></div>
+        <div class="field"><label>Money account when Zoho doesn't say</label><select class="input" data-acc>${accounts.map(a => html`<option value="${a.id}">${a.name}</option>`)}<option value="">New account "Bank"</option></select></div>
+        <label class="check full"><input type="checkbox" data-paid checked><span>If no payments file is chosen, record invoices that are paid in Zoho as paid</span></label>
+      </div>
+      <div data-preview></div></div>`,
+    footer: html`<button class="btn" data-x>Close</button><button class="btn primary" data-run disabled>Import</button>`,
+  });
+  const q = x => s.el.querySelector(x);
+  q('[data-x]').onclick = () => s.close();
+  const chosen = () => {
+    const out = {};
+    for (const f of files) if (f.type && !out[f.type]) out[f.type] = { rows: f.rows, map: f.map };
+    return out;
+  };
+  const renderFiles = () => {
+    q('[data-filelist]').innerHTML = files.map((f, i) => {
+      const spec = f.type && FILES[f.type];
+      const missing = spec ? spec.fields.filter(x => x.req && !f.map[x.k]) : [];
+      return html`<div class="card" style="padding:12px 14px;margin-bottom:8px"><div class="row" style="gap:8px;flex-wrap:wrap"><div class="grow"><b class="small">${f.name}</b><div class="tiny muted">${f.rows.length} rows</div></div>
+        <select class="input" style="width:auto" data-type="${i}"><option value="">Don't import</option>${Object.entries(FILES).map(([k, v]) => html`<option value="${k}" ${f.type === k ? raw('selected') : ''}>${v.label}</option>`)}</select></div>
+        ${missing.length ? html`<div class="small danger-text" style="margin-top:6px">Couldn't find: ${missing.map(x => x.label).join(', ')} — pick the column below.</div>` : ''}
+        ${spec ? html`<details ${missing.length ? raw('open') : ''} style="margin-top:6px"><summary class="tiny muted" style="cursor:pointer;min-height:32px;display:flex;align-items:center">Columns used</summary><div class="form-grid" style="margin-top:6px">${spec.fields.map(x => html`<div class="field"><label class="tiny">${x.label}${x.req ? ' *' : ''}</label><select class="input" data-map="${i}" data-k="${x.k}"><option value="">—</option>${f.headers.map(h => html`<option ${f.map[x.k] === h ? raw('selected') : ''}>${h}</option>`)}</select></div>`)}</div></details>` : ''}</div>`.s;
+    }).join('');
+  };
+  const preview = async () => {
+    const box = q('[data-preview]'); result = null; q('[data-run]').disabled = true;
+    const ch = chosen();
+    if (!Object.keys(ch).length) { box.innerHTML = ''; return; }
+    for (const f of files) if (f.type && FILES[f.type].fields.some(x => x.req && !f.map[x.k])) { box.innerHTML = html`<div class="small muted">Pick the missing columns above to continue.</div>`.s; return; }
+    try {
+      result = await buildImport(ch, store, { planId: q('[data-plan]').value || null, accountId: q('[data-acc]').value || null, paidFromStatus: q('[data-paid]').checked });
+    } catch (e) { box.innerHTML = html`<div class="small danger-text">Could not read the files: ${e.message}</div>`.s; return; }
+    const c = result.counts;
+    const sample = result.ops.filter(o => o.entity === 'invoices').slice(0, 3);
+    box.innerHTML = html`<div class="card" style="padding:14px"><h3 style="margin-bottom:8px">${icon('check')} Ready to import</h3>
+      <div class="kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px">${[['Members', `${c.members}`, `${c.active} active`], ['Invoices', c.invoices], ['Payments', c.payments], ['Expenses', c.expenses]].map(([l, v, sub]) => html`<div><div class="tiny muted">${l}</div><div style="font-size:22px;font-weight:700" class="num">${v}</div>${sub ? html`<div class="tiny muted">${sub}</div>` : ''}</div>`)}</div>
+      ${sample.length ? html`<div class="tiny muted" style="margin-top:10px">Example: ${sample.map(o => `${o.data.number} · ${o.data.issue_date} · ${o.data.items.length} line(s) · GST ${o.data.gst_rate}%`).join('  |  ')}</div>` : ''}
+      ${result.warn.length ? html`<ul class="small" style="margin:10px 0 0 18px;padding:0">${result.warn.map(w => html`<li>${w}</li>`)}</ul>` : ''}
+      <div class="tiny muted" style="margin-top:10px">Members get the chosen plan and price; check each one's plan, seat and price afterwards. Automatic invoicing will be switched off so old months aren't billed twice — turn it back on in Settings when ready. A backup is taken first.</div></div>`.s;
+    q('[data-run]').disabled = !result.ops.length;
+  };
+  q('[data-files]').onchange = async e => {
+    for (const file of e.target.files) {
+      if (file.size > 20 * 1024 * 1024) { toast(`${file.name} is too large`, { error: true }); continue; }
+      const { headers, rows } = parseCSV(await file.text());
+      const type = detectFile(headers);
+      files.push({ name: file.name, headers, rows, type, map: type ? guessMapping(type, headers) : {} });
+    }
+    e.target.value = '';
+    renderFiles(); preview();
+  };
+  s.el.addEventListener('change', e => {
+    const t = e.target;
+    if (t.dataset.type !== undefined) { const f = files[+t.dataset.type]; f.type = t.value || null; f.map = f.type ? guessMapping(f.type, f.headers) : {}; renderFiles(); }
+    else if (t.dataset.map !== undefined) files[+t.dataset.map].map[t.dataset.k] = t.value || undefined;
+    else if (!t.matches('[data-plan],[data-acc],[data-paid]')) return;
+    if (t.dataset.map !== undefined) renderFiles();
+    preview();
+  });
+  q('[data-run]').onclick = async () => {
+    if (!result || busy) return;
+    if (!store.online) return toast('You need to be online to import', { error: true });
+    busy = true; q('[data-run]').disabled = true; q('[data-x]').disabled = true;
+    const ORDER = ['plans', 'accounts', 'members', 'invoices', 'payments', 'transactions'];
+    const ops = result.ops.slice().sort((a, b) => ORDER.indexOf(a.entity) - ORDER.indexOf(b.entity));
+    const totals = { created: {}, skipped: 0 }; const errors = [];
+    const box = q('[data-preview]'); const CH = 150;
+    const autoOff = ops.some(o => o.entity === 'members' && o.data.status === 'active' && o.data.price > 0) && store.settings.auto_invoice !== false;
+    try {
+      await store.sync();
+      for (let i = 0; i < ops.length; i += CH) {
+        box.innerHTML = html`<div class="card" style="padding:14px"><div class="small">Importing… ${Math.min(i, ops.length)} of ${ops.length}</div><div style="height:6px;border-radius:3px;background:var(--line);margin-top:8px;overflow:hidden"><div style="height:100%;width:${Math.round(i / ops.length * 100)}%;background:var(--text)"></div></div><div class="tiny muted" style="margin-top:6px">Keep this screen open.</div></div>`.s;
+        const last = i + CH >= ops.length;
+        const r = await api('/api/import', { method: 'POST', body: { ops: ops.slice(i, i + CH), first: i === 0, last: false, source: 'Zoho Books' } });
+        for (const [k, n] of Object.entries(r.created)) totals.created[k] = (totals.created[k] || 0) + n;
+        totals.skipped += r.skipped; errors.push(...r.errors);
+        if (last) await api('/api/import', { method: 'POST', body: { ops: [], last: true, totals, source: 'Zoho Books', auto_invoice_off: autoOff } });
+      }
+      await store.sync();
+      const t = totals.created;
+      box.innerHTML = html`<div class="card" style="padding:14px"><h3>${icon('check')} Import finished</h3>
+        <div class="small">Added ${t.members || 0} members, ${t.invoices || 0} invoices, ${t.payments || 0} payments, ${t.transactions || 0} expenses${t.accounts ? `, ${t.accounts} accounts` : ''}.${totals.skipped ? ` ${totals.skipped} were already there and were skipped.` : ''}</div>
+        ${autoOff ? html`<div class="small" style="margin-top:6px">Automatic invoicing is now <b>off</b>. Check members' plans and prices, then switch it on in Settings → Company & invoices.</div>` : ''}
+        ${errors.length ? html`<div class="small danger-text" style="margin-top:8px">${errors.length} record(s) could not be imported:</div><ul class="tiny" style="margin:4px 0 0 18px;padding:0">${errors.slice(0, 20).map(e => html`<li>${e.label}: ${e.error}</li>`)}</ul>` : ''}</div>`.s;
+      toast('Zoho import finished');
+    } catch (e) {
+      box.innerHTML = html`<div class="small danger-text">Import stopped: ${e.message}. What was imported so far is saved; run the import again to continue — nothing is added twice.</div>`.s;
+    } finally { busy = false; q('[data-x]').disabled = false; q('[data-run]').textContent = 'Done'; q('[data-run]').disabled = false; q('[data-run]').onclick = () => { s.close(); ctx.rerender(); }; }
+  };
+}
 
 function clearDataSheet(ctx) {
   const n = e => ctx.store.all(e).length;
@@ -73,6 +180,7 @@ export const settingsView = {
       <div class="card"><h3>${icon('download')} Export</h3><div class="btns"><a class="btn sm" href="/api/export.xlsx">${icon('download')} Everything (Excel)</a></div><div class="field" style="margin-top:12px"><label>One table as CSV</label><div class="row"><select class="input" data-exp>${SYNC_ENTITIES.map(e => html`<option value="${e}">${ENTITIES[e].label}</option>`)}</select><button class="btn" data-act="csv">CSV</button></div></div></div>
       <div class="card"><h3>${icon('history')} Backups</h3><div class="tiny muted" style="margin-bottom:8px">A backup is taken automatically every day; the last 14 are kept.</div><div class="list" data-backups><div class="muted small">Loading…</div></div>${store.canWrite() ? html`<button class="btn sm" style="margin-top:10px" data-act="backup">Back up now</button>` : ''}</div>
       <div class="card"><h3>${icon('lock')} Documents vault</h3><button class="btn sm" data-act="vaultpin">Change vault PIN</button></div>
+      ${store.canWrite() ? html`<div class="card"><h3>${icon('upload')} Import from Zoho Books</h3><div class="tiny muted" style="margin-bottom:10px">Bring in your customers, invoices, payments and expenses from Zoho Books CSV exports. Safe to run again — records already imported are skipped.</div><button class="btn" data-act="zoho">${icon('upload')} Import from Zoho</button></div>` : ''}
       ${store.canWrite() ? html`<div class="card"><h3>${icon('trash')} Start fresh</h3><div class="tiny muted" style="margin-bottom:10px">Remove the sample members, desks, bookings, leads, invoices and money so you can enter your real data. Founder logins, PINs and Face ID stay.</div><button class="btn danger" data-act="cleardata">${icon('trash')} Clear sample data</button></div>` : ''}
     </div></div>`;
   },
@@ -85,6 +193,7 @@ export const settingsView = {
     pin: () => pinSheet('Change your PIN', '/api/auth/pin'),
     vaultpin: () => pinSheet('Change vault PIN', '/api/auth/vault/pin'),
     cleardata: (_el, ctx) => clearDataSheet(ctx),
+    zoho: (_el, ctx) => zohoSheet(ctx),
     passkey: async (_el, ctx) => { if (await registerPasskey()) { ctx.store.me = await api('/api/auth/me'); ctx.rerender(); } },
     rmkey: async (el, ctx) => { await api(`/api/auth/webauthn/${encodeURIComponent(el.dataset.id)}`, { method: 'DELETE' }); localStorage.removeItem('cos_passkey_' + ctx.store.me.id); ctx.store.me = await api('/api/auth/me'); ctx.rerender(); toast('Removed'); },
     theme: (el, ctx) => { localStorage.setItem('cos_theme', el.dataset.v); applyTheme(el.dataset.v); ctx.rerender(); },

@@ -52,7 +52,7 @@ function describeChanges(entity, before, after) {
 }
 
 /** Apply one mutation. Returns { status: 'ok'|'conflict'|'error', row?, errors? } */
-export async function applyOp(op, user, settings) {
+export async function applyOp(op, user, settings, { quiet = false, rules = ctx } = {}) {
   const { entity, id } = op;
   const spec = ENTITIES[entity];
   if (!spec) return { status: 'error', errors: { _: 'Unknown entity' } };
@@ -89,12 +89,13 @@ export async function applyOp(op, user, settings) {
   if (Object.keys(errors).length) return { status: 'error', errors };
   const rec = existing ? { ...existing, ...value } : { id, ...value, created_at: now, created_by: user.id, deleted: false };
   if (existing?.deleted) rec.deleted = false;
-  const ruleErrors = await applyRules(entity, rec, ctx);
+  const ruleErrors = await applyRules(entity, rec, rules);
   if (Object.keys(ruleErrors).length) return { status: 'error', errors: ruleErrors };
   await assignAuto(entity, rec, settings);
   await stamp(rec);
   await writeRow(entity, rec, { isNew: !existing });
   if (opId) await db.execute({ sql: 'INSERT OR IGNORE INTO applied_ops (op_id, at) VALUES (?, ?)', args: [opId, now] });
+  if (quiet) return { status: 'ok', row: rec };
   const title = await titleOf(entity, rec);
   const summary = existing ? `Updated ${spec.label.toLowerCase()} ${title}${(() => { const c = describeChanges(entity, existing, rec); return c ? ` (${c})` : ''; })()}` : `Added ${spec.label.toLowerCase()} ${title}`;
   await logActivity(user.id, entity, id, existing ? 'update' : 'create', summary);
@@ -374,6 +375,42 @@ export function apiRouter({ generateInvoices }) {
     const total = Object.values(out.cleared).reduce((a, b) => a + b, 0);
     await logActivity(req.user.id, 'admin', null, 'delete', `${req.user.name} cleared the sample data (${total} records${keepSetup ? '; kept plans, spaces and accounts' : ''}). A backup was taken first.`);
     res.json({ ok: true, ...out });
+  });
+
+  // Import (e.g. from Zoho Books). The browser sends creates in chunks; each goes through the same
+  // validation and rules as a normal save. Re-importing the same file skips what is already there.
+  const IMPORT_ORDER = ['plans', 'accounts', 'members', 'invoices', 'payments', 'transactions'];
+  r.post('/import', requireWriter, async (req, res) => {
+    const { ops, first, last, source } = req.body || {};
+    if (!Array.isArray(ops) || ops.length > 400) return res.status(400).json({ error: 'Send 1–400 records per request' });
+    if (first) await withLock(() => runBackup('before-import'));
+    const settings = await getSettings();
+    // Cache whole tables for this chunk so rule checks don't re-read the database for every record.
+    const lists = {};
+    const rules = {
+      get: async (e, id) => (e === 'founders' ? null : (lists[e]?.find(x => x.id === id) || getRow(e, id))),
+      list: async e => (lists[e] ??= await listRows(e)),
+    };
+    const out = { created: {}, skipped: 0, errors: [] };
+    const sorted = ops.filter(o => o && IMPORT_ORDER.includes(o.entity)).sort((a, b) => IMPORT_ORDER.indexOf(a.entity) - IMPORT_ORDER.indexOf(b.entity));
+    for (const op of sorted) {
+      try {
+        const r1 = await withLock(() => applyOp({ entity: op.entity, id: op.id, op: 'upsert', base_version: null, data: op.data }, req.user, settings, { quiet: true, rules }));
+        if (r1.status === 'ok') { out.created[op.entity] = (out.created[op.entity] || 0) + 1; lists[op.entity]?.push(r1.row); }
+        else if (r1.status === 'conflict') out.skipped++;
+        else if (out.errors.length < 50) out.errors.push({ entity: op.entity, label: String(op.label || '').slice(0, 80), error: Object.values(r1.errors || {}).join('; ') });
+      } catch (e) {
+        console.error('import failed', e);
+        if (out.errors.length < 50) out.errors.push({ entity: op.entity, label: String(op.label || '').slice(0, 80), error: 'Server error' });
+      }
+    }
+    if (last) {
+      const t = req.body.totals || {};
+      const parts = Object.entries(t.created || {}).map(([e, n]) => `${n} ${ENTITIES[e]?.label.toLowerCase() || e}${n === 1 ? '' : 's'}`);
+      await logActivity(req.user.id, 'import', null, 'create', `${req.user.name} imported from ${String(source || 'a file').slice(0, 40)}: ${parts.join(', ') || 'nothing new'}${t.skipped ? ` (${t.skipped} already there)` : ''}`);
+      if (req.body.auto_invoice_off) await setSetting('auto_invoice', false);
+    }
+    res.json(out);
   });
 
   // Documents vault (second PIN)

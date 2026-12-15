@@ -1,8 +1,8 @@
 // Service worker: app shell offline; data lives in IndexedDB and syncs via the API (never cached here).
-const VERSION = 'cos-v1';
+const VERSION = 'cos-v2';
 const SHELL = [
   '/', '/index.html', '/css/app.css', '/manifest.webmanifest', '/icons/icon.svg', '/icons/icon-192.png', '/vendor/webauthn.js',
-  '/js/app.js', '/js/store.js', '/js/ui.js', '/js/forms.js', '/js/alerts.js', '/shared/schema.js', '/shared/logic.js',
+  '/js/app.js', '/js/store.js', '/js/ui.js', '/js/forms.js', '/js/alerts.js', '/js/zoho.js', '/shared/schema.js', '/shared/logic.js',
   ...['dashboard', 'members', 'spaces', 'bookings', 'leads', 'billing', 'finance', 'tasks', 'facility', 'community', 'meetings', 'goals', 'vault', 'settings'].map(v => `/js/views/${v}.js`),
 ];
 self.addEventListener('install', e => {
