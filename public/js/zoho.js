@@ -239,7 +239,7 @@ export async function buildImport(files, store, opts) {
         created: parseDate(val('contacts', r, 'created'), order), zohoStatus: val('contacts', r, 'status'), notes: cut(notes, 4000),
       });
     }
-    if (vendors) warn.push(`${vendors} vendor${vendors === 1 ? ' was' : 's were'} in the customers file skipped (they are not members).`);
+    if (vendors) warn.push(`${vendors} vendor${vendors === 1 ? '' : 's'} in the customers file ${vendors === 1 ? 'was' : 'were'} skipped (they are not members).`);
   }
 
   // 2. Invoices (Zoho exports one row per line item)
